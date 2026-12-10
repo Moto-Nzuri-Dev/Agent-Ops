@@ -36,12 +36,14 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"], baseUri: ["'self'"], formAction: ["'self'"], frameAncestors: ["'self'"],
-      objectSrc: ["'none'"], scriptSrc: ["'self'"], styleSrc: ["'self'"], imgSrc: ["'self'", "blob:", "data:"],
-      connectSrc: ["'self'"], fontSrc: ["'self'"], mediaSrc: ["'self'"], workerSrc: ["'self'", "blob:"]
+      objectSrc: ["'none'"], scriptSrc: ["'self'", "https://unpkg.com", "https://cdn.jsdelivr.net"], styleSrc: ["'self'", "https://unpkg.com", "https://cdn.jsdelivr.net"], imgSrc: ["'self'", "blob:", "data:", "https://*.tile.openstreetmap.org", "https://*.basemaps.cartocdn.com", "https://unpkg.com", "https://cdn.jsdelivr.net", "https://cdn.jsdelivr.net"],
+      connectSrc: ["'self'", "https://router.project-osrm.org"], fontSrc: ["'self'", "https://unpkg.com", "https://cdn.jsdelivr.net"], mediaSrc: ["'self'"], workerSrc: ["'self'", "blob:"]
     }
   },
   crossOriginResourcePolicy: { policy: "same-origin" }
 }));
+// Permit first-party pages to request device geolocation for explicit field GPS capture.
+app.use((req, res, next) => { res.setHeader("Permissions-Policy", "geolocation=(self)"); next(); });
 app.use(compression());
 app.use(express.json({ limit: `${Math.max(8, MAX_MB * 2)}mb` }));
 app.use(express.urlencoded({ extended: false, limit: "100kb" }));
@@ -69,6 +71,9 @@ const publicDir = path.join(__dirname, "public");
 const masterSeedPath = path.join(__dirname, "data", "mn-master-seed.json");
 let masterSeed = [];
 try { masterSeed = JSON.parse(fs.readFileSync(masterSeedPath, "utf8")); } catch (error) { log.warn({ err: error }, "Master seed file could not be loaded"); }
+const operationsMapSeedPath = path.join(__dirname, "data", "mn-operations-map-seed.json");
+let operationsMapSeed = [];
+try { operationsMapSeed = JSON.parse(fs.readFileSync(operationsMapSeedPath, "utf8")); } catch (error) { log.warn({ err: error }, "Operations map seed could not be loaded"); }
 app.use(express.static(publicDir, { etag: true, setHeaders: (res, filePath) => {
   if (filePath.endsWith(".html") || /[\\/]admin\.(js|css)$/.test(filePath) || /[\\/]driver\.(js|css)$/.test(filePath) || /[\\/]representative\.(js|css)$/.test(filePath)) {
     res.setHeader("Cache-Control", "no-store, max-age=0");
@@ -82,6 +87,7 @@ app.get(REPRESENTATIVE_PATH, (req, res) => { res.setHeader("Cache-Control", "no-
 app.get(TECHNICIAN_PATH, (req, res) => { res.setHeader("Cache-Control", "no-store"); res.sendFile(path.join(publicDir, "technician.html")); });
 app.get(CUSTOMER_CARE_PATH, (req, res) => { res.setHeader("Cache-Control", "no-store"); res.sendFile(path.join(publicDir, "customer-care.html")); });
 app.get("/onboarding", (req, res) => { res.setHeader("Cache-Control", "no-store"); res.sendFile(path.join(publicDir, "onboarding.html")); });
+app.get("/operations", (req,res)=>{res.setHeader("Cache-Control","no-store");res.sendFile(path.join(publicDir,"operations.html"));});
 
 function deviceInfo(req) {
   const ua = req.get("user-agent") || "", ip = req.ip || null;
@@ -163,7 +169,33 @@ async function requireAnyPortal(req, res, next) {
 async function writeSecurity(event_type, req, user_id, metadata = {}) {
   const d = deviceInfo(req);
   await supabaseAdmin.from("security_events").insert({ event_type, user_id, ip: d.ip, ip_hash: d.ip_hash, user_agent: d.user_agent, metadata });
+  if(user_id && /_login$/.test(event_type)) {
+    const {data:u}=await supabaseAdmin.auth.admin.getUserById(user_id);
+    await supabaseAdmin.from("ops_activity_events").insert({user_id,user_email:u?.user?.email||null,user_role:event_type.replace("_login",""),event_type:"sign_in",summary:"Portal sign-in",metadata:{}});
+  }
 }
+
+// Record successful authenticated write actions as an operational audit trail.
+app.use("/api", (req,res,next)=>{
+  const pathName=req.path||"";
+  if(!["POST","PUT","PATCH","DELETE"].includes(req.method)||pathName.endsWith("/login")||pathName==="/ops/heartbeat"||pathName.startsWith("/ops/routes")||pathName.startsWith("/ops/locations"))return next();
+  res.on("finish",async()=>{
+    if(res.statusCode>=400)return;
+    try{
+      const user=await getUser(req);if(!user)return;
+      const checks=await Promise.all([
+        supabaseAdmin.from("admin_allowlist").select("user_id").eq("user_id",user.id).maybeSingle(),
+        supabaseAdmin.from("agent_representative_profiles").select("user_id").eq("user_id",user.id).maybeSingle(),
+        supabaseAdmin.from("driver_profiles").select("user_id").eq("user_id",user.id).maybeSingle(),
+        supabaseAdmin.from("technician_profiles").select("user_id").eq("user_id",user.id).maybeSingle(),
+        supabaseAdmin.from("customer_care_profiles").select("user_id").eq("user_id",user.id).maybeSingle()
+      ]);
+      const role=checks[0].data?"Administrator":checks[1].data?"Representative":checks[2].data?"Driver":checks[3].data?"Technician":checks[4].data?"Customer Care":"Portal user";
+      await supabaseAdmin.from("ops_activity_events").insert({user_id:user.id,user_email:user.email,user_role:role,event_type:`${req.method.toLowerCase()}_action`,entity_type:pathName.split("/")[2]||"portal",summary:`${req.method} ${pathName}`.slice(0,240),metadata:{status_code:res.statusCode}});
+    }catch(e){log.warn({err:e},"Could not record authenticated write action")}
+  });
+  next();
+});
 
 // Phase 2: in-app notifications. Notification delivery is best-effort; operational writes must still succeed.
 async function createNotification(recipient_id, title, body, related_type = null, related_id = null) {
@@ -191,12 +223,22 @@ app.post("/api/onboarding", requireAnyPortal, async (req, res) => {
   for (const key of required) if (!String(b[key] || "").trim()) return res.status(400).json({ error: `${key.replaceAll("_", " ")} is required.` });
   const lat = b.latitude === "" || b.latitude == null ? null : Number(b.latitude);
   const lng = b.longitude === "" || b.longitude == null ? null : Number(b.longitude);
+  if ((lat === null) !== (lng === null)) return res.status(400).json({ error: "Latitude and longitude must be provided together." });
   if (lat !== null && (!Number.isFinite(lat) || lat < -90 || lat > 90)) return res.status(400).json({ error: "Latitude must be between -90 and 90." });
   if (lng !== null && (!Number.isFinite(lng) || lng < -180 || lng > 180)) return res.status(400).json({ error: "Longitude must be between -180 and 180." });
+  const gpsAccuracy = b.gps_accuracy_meters === "" || b.gps_accuracy_meters == null ? null : Number(b.gps_accuracy_meters);
+  if (gpsAccuracy !== null && (!Number.isFinite(gpsAccuracy) || gpsAccuracy <= 0 || gpsAccuracy > 100000)) return res.status(400).json({ error: "GPS accuracy must be a positive number of metres." });
+  const gpsMethod = String(b.gps_capture_method || (lat !== null ? "manual" : "")).trim() || null;
+  if (gpsMethod !== null && !["gps", "manual"].includes(gpsMethod)) return res.status(400).json({ error: "GPS source must be gps or manual." });
+  if (gpsMethod === "gps" && (lat === null || gpsAccuracy === null)) return res.status(400).json({ error: "Automatic GPS records require coordinates and an accuracy reading." });
+  const gpsCapturedAt = b.gps_captured_at ? new Date(b.gps_captured_at) : null;
+  if (b.gps_captured_at && Number.isNaN(gpsCapturedAt.getTime())) return res.status(400).json({ error: "GPS capture time is invalid." });
   const payload = {
     date_onboarded: b.date_onboarded, agent_id: String(b.agent_id || "").trim() || null,
     agent_name: String(b.agent_name).trim(), shop_name: String(b.shop_name).trim(), location: String(b.location).trim(),
     agent_phone_number: String(b.agent_phone_number).trim(), latitude: lat, longitude: lng,
+    gps_accuracy_meters: gpsMethod === "gps" ? gpsAccuracy : null, gps_capture_method: gpsMethod,
+    gps_captured_at: gpsMethod === "gps" ? gpsCapturedAt?.toISOString() || new Date().toISOString() : null,
     projected_number_of_canisters: b.projected_number_of_canisters === "" || b.projected_number_of_canisters == null ? null : Number(b.projected_number_of_canisters),
     actual_canisters_required: b.actual_canisters_required === "" || b.actual_canisters_required == null ? null : Number(b.actual_canisters_required),
     display_delivered: String(b.display_delivered || "Not recorded"), onboarding_status: String(b.onboarding_status || "Pending"),
@@ -218,6 +260,149 @@ app.patch("/api/onboarding/:id", requireAnyPortal, async (req, res) => {
   if (error) return res.status(400).json({ error: error.message });
   await writeSecurity("agent_onboarding_updated", req, req.user.id, { record_id: data.id });
   res.json({ data });
+});
+
+
+// v4.1 operational workspace: shared shop map, route plans, activity and submission history.
+async function logOpsActivity(req, event_type, summary, entity_type = null, entity_id = null, metadata = {}) {
+  try {
+    await supabaseAdmin.from("ops_activity_events").insert({
+      user_id: req.user.id, user_email: req.user.email, user_role: req.portalRole || req.roleLabel || "Portal user",
+      event_type, entity_type, entity_id: entity_id ? String(entity_id) : null,
+      summary: String(summary || event_type).slice(0, 240), metadata
+    });
+  } catch (e) { log.warn({ err: e }, "Could not write ops activity"); }
+}
+function validPoint(lat, lng) {
+  const a = Number(lat), b = Number(lng);
+  return lat !== null && lng !== null && lat !== "" && lng !== "" && Number.isFinite(a) && Number.isFinite(b) && a >= -90 && a <= 90 && b >= -180 && b <= 180;
+}
+app.get("/api/ops/shops", requireAnyPortal, async (req, res) => {
+  const q = String(req.query.q || "").trim().toLowerCase().slice(0,120);
+  const [master, reps, forms, onboarding] = await Promise.all([
+    Promise.resolve({ data: operationsMapSeed.length ? operationsMapSeed : masterSeed, error: null }),
+    supabaseAdmin.from("agent_representative_submissions").select("id,shop_name,location,agent_name,latitude,longitude,kp_number,created_at,is_selling,master_seed_no").order("created_at",{ascending:false}).limit(10000),
+    supabaseAdmin.from("shop_submissions").select("id,shop_name,location,agent_name,latitude,longitude,kp,created_at,is_selling,needs_machine").order("created_at",{ascending:false}).limit(10000),
+    supabaseAdmin.from("agent_onboarding_tracker").select("id,shop_name,location,agent_name,latitude,longitude,created_at,onboarding_status").order("created_at",{ascending:false}).limit(5000)
+  ]);
+  const failed=[reps,forms,onboarding].find(x=>x.error); if(failed)return res.status(400).json({error:failed.error.message});
+  const rows=[
+    ...(master.data||[]).map((x,i)=>({...x,id:String(x.source_id||x.master_seed_no||x.id||`master-${i}`),source:"Master",source_id:String(x.source_id||x.master_seed_no||x.id||i),shop_name:x.shop_name||x.name||"",location:x.location||x.area||"",latitude:x.latitude??null,longitude:x.longitude??null,agent_name:x.agent_name||"",created_at:x.created_at||null})),
+    ...(reps.data||[]).map(x=>({...x,source:"Representative",source_id:x.id,latitude:x.latitude??null,longitude:x.longitude??null})),
+    ...(forms.data||[]).map(x=>({...x,source:"Agent Form",source_id:x.id,kp_number:x.kp||""})),
+    ...(onboarding.data||[]).map(x=>({...x,source:"Onboarding",source_id:x.id}))
+  ];
+  const {data:overrides,error:overrideError}=await supabaseAdmin.from("ops_shop_location_overrides").select("source,source_id,latitude,longitude,updated_at,updated_by_email");
+  if(overrideError)return res.status(400).json({error:overrideError.message});
+  const overrideMap=new Map((overrides||[]).map(x=>[`${x.source}:${x.source_id}`,x]));
+  for(const row of rows){const o=overrideMap.get(`${row.source}:${row.source_id}`);if(o){row.latitude=o.latitude;row.longitude=o.longitude;row.location_override=true;row.location_updated_at=o.updated_at;}}
+  const filtered=q?rows.filter(x=>[x.shop_name,x.location,x.agent_name,x.kp_number,x.source].some(v=>String(v??"").toLowerCase().includes(q))):rows;
+  res.json({data:filtered,role:req.portalRole});
+});
+
+app.post("/api/ops/locations", requireAdmin, async (req,res)=>{
+  const b=req.body||{},source=String(b.source||""),source_id=String(b.source_id||"");
+  if(!["Master","Representative","Agent Form","Onboarding"].includes(source)||!source_id)return res.status(400).json({error:"A valid shop source and record ID are required."});
+  const lat=b.latitude===null||b.latitude===""?null:Number(b.latitude),lng=b.longitude===null||b.longitude===""?null:Number(b.longitude);
+  if((lat===null)!==(lng===null))return res.status(400).json({error:"Latitude and longitude must both be provided or both be blank."});
+  if(lat!==null&&!validPoint(lat,lng))return res.status(400).json({error:"Coordinates are outside valid latitude/longitude ranges."});
+  const payload={source,source_id,latitude:lat,longitude:lng,updated_by:req.user.id,updated_by_email:req.user.email,updated_at:new Date().toISOString()};
+  const {data,error}=await supabaseAdmin.from("ops_shop_location_overrides").upsert(payload,{onConflict:"source,source_id"}).select().single();
+  if(error)return res.status(400).json({error:error.message});
+  await logOpsActivity(req,"shop_location_updated",`Updated GPS for ${source} record ${source_id}`,"shop_location",source_id,{source,latitude:lat,longitude:lng});
+  res.json({data});
+});
+app.delete("/api/ops/locations/:source/:sourceId", requireAdmin, async (req,res)=>{
+  const {error}=await supabaseAdmin.from("ops_shop_location_overrides").delete().eq("source",req.params.source).eq("source_id",req.params.sourceId);
+  if(error)return res.status(400).json({error:error.message});
+  await logOpsActivity(req,"shop_location_override_deleted",`Removed GPS override for ${req.params.source} record ${req.params.sourceId}`,"shop_location",req.params.sourceId);
+  res.json({ok:true});
+});
+
+app.get("/api/ops/routes", requireAnyPortal, async (req,res)=>{
+  let query=supabaseAdmin.from("ops_routes").select("*").order("route_date",{ascending:false}).limit(500);
+  if(!["Administrator","Customer Care"].includes(req.portalRole)) query=query.eq("created_by",req.user.id);
+  const {data,error}=await query; if(error)return res.status(400).json({error:error.message});
+  res.json({data:data||[],role:req.portalRole,current_user_id:req.user.id});
+});
+app.post("/api/ops/routes", requireAnyPortal, async (req,res)=>{
+  const b=req.body||{}, stops=Array.isArray(b.stops)?b.stops:[];
+  if(String(b.route_name||"").trim().length<2)return res.status(400).json({error:"Route name is required."});
+  if(!stops.length)return res.status(400).json({error:"Add at least one shop to the route."});
+  if(stops.length>100)return res.status(400).json({error:"A route can contain at most 100 stops."});
+  const clean=stops.map((s,i)=>({id:String(s.id||""),shop_name:String(s.shop_name||"").slice(0,180),location:String(s.location||"").slice(0,180),latitude:validPoint(s.latitude,s.longitude)?Number(s.latitude):null,longitude:validPoint(s.latitude,s.longitude)?Number(s.longitude):null,sequence:i+1,status:["Pending","Visited","Skipped"].includes(s.status)?s.status:"Pending"}));
+  if(clean.some(x=>!x.id||!x.shop_name))return res.status(400).json({error:"Every route stop must have a valid shop."});
+  const payload={route_name:String(b.route_name).trim().slice(0,160),route_date:b.route_date||new Date().toISOString().slice(0,10),stops:clean,notes:String(b.notes||"").slice(0,2000),created_by:req.user.id,created_by_email:req.user.email,created_by_role:req.portalRole};
+  const {data,error}=await supabaseAdmin.from("ops_routes").insert(payload).select().single();
+  if(error)return res.status(400).json({error:error.message});
+  await logOpsActivity(req,"route_created",`Created route ${payload.route_name}`,"route",data.id,{stop_count:clean.length});
+  res.status(201).json({data});
+});
+app.patch("/api/ops/routes/:id", requireAnyPortal, async (req,res)=>{
+  const b=req.body||{}, {data:existing,error:readErr}=await supabaseAdmin.from("ops_routes").select("*").eq("id",req.params.id).maybeSingle();
+  if(readErr||!existing)return res.status(404).json({error:"Route not found."});
+  if(req.portalRole!=="Administrator"&&existing.created_by!==req.user.id)return res.status(403).json({error:"You can only update routes you created."});
+  const patch={updated_at:new Date().toISOString()};
+  if(b.route_name!==undefined)patch.route_name=String(b.route_name).trim().slice(0,160);
+  if(b.route_date!==undefined)patch.route_date=b.route_date;
+  if(b.notes!==undefined)patch.notes=String(b.notes).slice(0,2000);
+  if(b.status!==undefined){if(!["Planned","In Progress","Completed","Cancelled"].includes(b.status))return res.status(400).json({error:"Invalid route status."});patch.status=b.status;if(b.status==="In Progress"&&!existing.started_at)patch.started_at=new Date().toISOString();if(b.status==="Completed")patch.completed_at=new Date().toISOString();}
+  if(b.stops!==undefined){if(!Array.isArray(b.stops)||b.stops.length>100)return res.status(400).json({error:"Invalid route stops."});patch.stops=b.stops.map((s,i)=>({...s,sequence:i+1,status:["Pending","Visited","Skipped"].includes(s.status)?s.status:"Pending"}));}
+  const {data,error}=await supabaseAdmin.from("ops_routes").update(patch).eq("id",req.params.id).select().single();
+  if(error)return res.status(400).json({error:error.message});
+  await logOpsActivity(req,"route_updated",`Updated route ${data.route_name}`,"route",data.id,{status:data.status});
+  res.json({data});
+});
+app.delete("/api/ops/routes/:id", requireAnyPortal, async (req,res)=>{
+  const {data:existing}=await supabaseAdmin.from("ops_routes").select("id,created_by,route_name").eq("id",req.params.id).maybeSingle();
+  if(!existing)return res.status(404).json({error:"Route not found."});
+  if(req.portalRole!=="Administrator"&&existing.created_by!==req.user.id)return res.status(403).json({error:"You can only delete routes you created."});
+  const {error}=await supabaseAdmin.from("ops_routes").delete().eq("id",req.params.id);if(error)return res.status(400).json({error:error.message});
+  await logOpsActivity(req,"route_deleted",`Deleted route ${existing.route_name}`,"route",existing.id);
+  res.json({ok:true});
+});
+app.post("/api/ops/heartbeat", requireAnyPortal, async (req,res)=>{
+  const last=Number(req.body?.client_timestamp||Date.now());
+  await logOpsActivity(req,"user_active","User active in portal", "session", null, {client_timestamp:Number.isFinite(last)?last:Date.now()});
+  res.json({ok:true,at:new Date().toISOString()});
+});
+app.get("/api/ops/activity", requireAnyPortal, async (req,res)=>{
+  const days=Math.min(366,Math.max(1,Number(req.query.days)||30));
+  let query=supabaseAdmin.from("ops_activity_events").select("*").gte("created_at",new Date(Date.now()-days*86400000).toISOString()).order("created_at",{ascending:false}).limit(3000);
+  if(!["Administrator","Customer Care"].includes(req.portalRole))query=query.eq("user_id",req.user.id);
+  const {data,error}=await query;if(error)return res.status(400).json({error:error.message});
+  res.json({data:data||[],role:req.portalRole});
+});
+app.get("/api/ops/history", requireAnyPortal, async (req,res)=>{
+  const period=String(req.query.period||"month"), now=new Date();
+  const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"Africa/Nairobi",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(now).map(p=>[p.type,p.value]));
+  const localToday=`${parts.year}-${parts.month}-${parts.day}`;
+  const anchor=new Date(`${localToday}T00:00:00+03:00`);let start=new Date(anchor);
+  if(period==="day"){}
+  else if(period==="week"){const weekday=new Date(`${localToday}T12:00:00+03:00`).getUTCDay();start.setUTCDate(start.getUTCDate()-((weekday+6)%7));}
+  else if(period==="month")start=new Date(`${parts.year}-${parts.month}-01T00:00:00+03:00`);
+  else if(period==="year")start=new Date(`${parts.year}-01-01T00:00:00+03:00`);
+  else return res.status(400).json({error:"Period must be day, week, month or year."});
+  const since=start.toISOString();
+  const [rep,form,onboard,visits,tickets]=await Promise.all([
+    supabaseAdmin.from("agent_representative_submissions").select("id,shop_name,location,agent_name,representative_email,representative_id,created_at").gte("created_at",since).order("created_at",{ascending:false}).limit(5000),
+    supabaseAdmin.from("shop_submissions").select("id,shop_name,location,agent_name,created_by,created_at").gte("created_at",since).order("created_at",{ascending:false}).limit(5000),
+    supabaseAdmin.from("agent_onboarding_tracker").select("id,shop_name,location,agent_name,created_by,created_by_email,created_by_role,created_at").gte("created_at",since).order("created_at",{ascending:false}).limit(5000),
+    supabaseAdmin.from("representative_shop_visits").select("id,shop_name,location,representative_email,representative_id,action,visited_at").gte("visited_at",since).order("visited_at",{ascending:false}).limit(5000),
+    supabaseAdmin.from("customer_care_tickets").select("id,ticket_no,shop_name,location,reported_by,created_by,created_at,status").gte("created_at",since).order("created_at",{ascending:false}).limit(5000)
+  ]);
+  const failed=[rep,form,onboard,visits,tickets].find(x=>x.error);if(failed)return res.status(400).json({error:failed.error.message});
+  let rows=[
+    ...(rep.data||[]).map(x=>({...x,source:"Representative submission",actor:x.representative_email||"Representative",event_at:x.created_at})),
+    ...(form.data||[]).map(x=>({...x,source:"Agent form submission",actor:x.created_by||"Agent",event_at:x.created_at})),
+    ...(onboard.data||[]).map(x=>({...x,source:"Agent onboarding",actor:x.created_by_email||x.created_by_role||"Portal user",event_at:x.created_at})),
+    ...(visits.data||[]).map(x=>({...x,source:"Shop visit",actor:x.representative_email||"Representative",event_at:x.visited_at})),
+    ...(tickets.data||[]).map(x=>({...x,source:"Customer care ticket",actor:x.reported_by||"Customer Care",event_at:x.created_at}))
+  ];
+  if(!["Administrator","Customer Care"].includes(req.portalRole))rows=rows.filter(x=>x.representative_id===req.user.id||x.created_by===req.user.id||x.actor===req.user.email);
+  const q=String(req.query.q||"").trim().toLowerCase();if(q)rows=rows.filter(x=>[x.shop_name,x.location,x.agent_name,x.actor,x.source,x.ticket_no].some(v=>String(v??"").toLowerCase().includes(q)));
+  rows.sort((a,b)=>new Date(b.event_at)-new Date(a.event_at));
+  res.json({data:rows.slice(0,5000),period,since});
 });
 
 app.post("/api/login", async (req, res) => {
