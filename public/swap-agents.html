@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="theme-color" content="#102f56"><title>Moto Nzuri | Swap Agents</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/swap-agents.css?v=4.3.2"></head>
+<body>
+<header><a class="brand" href="/"><img src="/favicon.svg" alt=""><span><b>MOTO NZURI</b><small>SWAP AGENTS · STOCK MANAGEMENT</small></span></a><nav><a href="/onboarding">Agent Onboarding</a><a href="/operations">Maps &amp; Route Plan</a></nav></header>
+<main>
+<section class="hero"><div><small>MOTO NZURI FIELD OPERATIONS</small><h1>Swap Agents</h1><p>Canister stock for every swap agent, updated live for everyone.</p></div><span class="tag" id="roleTag">STOCK MANAGEMENT</span></section>
+
+<section id="login" class="panel login"><h2>Sign in</h2><p>Swap agents, administrators, representatives and drivers sign in here with their Moto Nzuri account.</p>
+<form id="loginForm"><label>Email<input name="email" type="email" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button><p id="loginMsg" class="msg" role="status"></p></form></section>
+
+<!-- Swap agent: own shop only -->
+<section id="agentView" hidden>
+  <div class="toolbar"><div><small>PERSONAL STOCK ACCOUNT</small><h2 id="agentName"></h2><p id="agentShop"></p></div><button class="light" id="agentLogout">Sign out</button></div>
+  <div class="balance"><small>AVAILABLE CANISTERS</small><strong id="balance">0</strong><span id="balanceNote">Live balance, refreshes automatically</span></div>
+  <div class="panel"><h2>Record stock movement</h2><form id="movementForm" class="formgrid"><label>Movement<select name="transaction_type"><option value="stock_out">Stock out / issued to customer</option><option value="return">Return stock</option></select></label><label>Quantity<input name="quantity" type="number" min="1" step="1" inputmode="numeric" required></label><label>Reference<input name="reference" maxlength="120" placeholder="Receipt / customer / reference"></label><label>Notes<input name="notes" maxlength="1000" placeholder="Optional details"></label><button>Save movement</button></form><p id="movementMsg" class="msg" role="status"></p></div>
+  <div class="panel"><div class="panelhead"><h2>My stock history</h2><button class="light" id="agentRefresh">Refresh</button></div><div class="tablewrap"><table><thead><tr><th>Date</th><th>Movement</th><th>Quantity</th><th>Reference</th><th>Recorded by</th><th>Notes</th></tr></thead><tbody id="agentRows"></tbody></table></div></div>
+</section>
+
+<!-- Staff: admin, representative, driver -->
+<section id="staffView" hidden>
+  <div class="toolbar"><div><small id="staffKicker">STOCK DESK</small><h2 id="staffTitle">Swap Agents Stock</h2><p id="staffWho"></p></div><div class="actions"><span class="live" id="liveDot" title="Auto-refreshing">● Live</span><button class="light" id="staffLogout">Sign out</button></div></div>
+  <div class="tabs" id="tabs" role="tablist">
+    <button class="tab" data-tab="dashboard" data-admin role="tab">Dashboard</button>
+    <button class="tab" data-tab="stock" role="tab">Quick stock</button>
+    <button class="tab" data-tab="roster" data-admin role="tab">Roster</button>
+  </div>
+
+  <div id="tab-dashboard" class="tabpane" hidden>
+    <div class="panelhead filters"><div><h2>Overview</h2><p id="dashStamp" class="muted"></p></div>
+      <div class="actions"><label class="inline">Low stock at or below<input id="lowThreshold" type="number" min="0" max="1000" value="3"></label><label class="inline">Chart<select id="chartDays"><option value="7">7 days</option><option value="14" selected>14 days</option><option value="30">30 days</option></select></label><button class="light" id="dashRefresh">Refresh</button></div></div>
+    <div class="kpis" id="kpis"></div>
+    <div class="panel"><div class="panelhead"><div><h2>Daily movement</h2><p>Canisters per day (Nairobi time)</p></div><div class="legend"><span class="k k-in"></span>Stock in <span class="k k-out"></span>Stock out <span class="k k-ret"></span>Returned</div></div><div id="chart" class="chart"></div></div>
+    <div class="cols">
+      <div class="panel"><div class="panelhead"><div><h2>Needs restocking</h2><p id="lowNote">Agents at or below the threshold</p></div></div><div class="tablewrap"><table><thead><tr><th>Shop</th><th>Balance</th><th>Out (30d)</th><th>Phone</th><th></th></tr></thead><tbody id="lowRows"></tbody></table></div></div>
+      <div class="panel"><div class="panelhead"><div><h2>Top movers</h2><p>Most canisters issued, last 30 days</p></div></div><div id="topMovers" class="movers"></div></div>
+    </div>
+    <div class="cols">
+      <div class="panel"><div class="panelhead"><div><h2>Who recorded stock</h2><p>Last 30 days, by account</p></div></div><div class="tablewrap"><table><thead><tr><th>Role</th><th>Account</th><th>Entries</th><th>Canisters</th><th>Last entry</th></tr></thead><tbody id="recorderRows"></tbody></table></div></div>
+      <div class="panel"><div class="panelhead"><div><h2>Recent activity</h2><p>Latest 25 stock movements</p></div></div><div class="tablewrap"><table><thead><tr><th>When</th><th>Shop</th><th>Movement</th><th>Qty</th><th>By</th></tr></thead><tbody id="recentRows"></tbody></table></div></div>
+    </div>
+  </div>
+
+  <div id="tab-stock" class="tabpane" hidden>
+    <div class="panel">
+      <div class="panelhead"><div><h2>Quick stock in / out</h2><p>Type a quantity on the shop's row and tap <b>+ In</b>, <b>− Out</b> or <b>Return</b>. The agent sees the new balance within seconds.</p></div></div>
+      <div class="qsbar"><label>Search<input id="qsSearch" type="search" placeholder="Shop, agent, code or location" autocomplete="off"></label><label>Show<select id="qsFilter"><option value="all">All agents</option><option value="low">Low stock</option><option value="zero">Out of stock</option></select></label><label>Reference (optional)<input id="qsRef" maxlength="120" placeholder="Delivery note / run / receipt"></label></div>
+      <div class="bulkbar" id="bulkBar" hidden><b id="bulkCount">0 selected</b><label class="inline">Action<select id="bulkType"><option value="allocation">Stock in</option><option value="stock_out">Stock out</option><option value="return">Return</option></select></label><label class="inline">Each<input id="bulkQty" type="number" min="1" step="1" value="1"></label><button id="bulkApply">Apply to selected</button><button class="light" id="bulkClear">Clear</button></div>
+      <div class="tablewrap"><table class="qs"><thead><tr><th><input type="checkbox" id="qsAll" aria-label="Select all shown"></th><th>Code</th><th>Shop / Agent</th><th>Balance</th><th>Quantity</th><th>Record</th></tr></thead><tbody id="qsRows"></tbody></table></div>
+      <p id="qsMsg" class="msg" role="status"></p>
+    </div>
+  </div>
+
+  <div id="tab-roster" class="tabpane" hidden>
+    <div class="panel">
+      <div class="panelhead"><div><h2>Registered Swap Agents</h2><p>Add shops, edit details, create agent logins and review each ledger.</p></div><div class="actions"><button class="light" id="exportCsv">Export ledger CSV</button><button class="light" id="rosterRefresh">Refresh</button><button id="addAgentBtn">+ Add Swap Agent</button></div></div>
+      <div class="qsbar"><label>Search<input id="rosterSearch" type="search" placeholder="Shop, agent, code, phone" autocomplete="off"></label></div>
+      <div class="tablewrap"><table><thead><tr><th>Code</th><th>Shop / Agent</th><th>Location</th><th>Phone</th><th>Opening</th><th>Balance</th><th>Account</th><th>Actions</th></tr></thead><tbody id="rosterRows"></tbody></table></div>
+      <p id="rosterMsg" class="msg" role="status"></p>
+    </div>
+  </div>
+</section>
+<footer>MOTO NZURI · INTERNAL FIELD OPERATIONS</footer>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<dialog id="agentDialog"><form id="agentForm" method="dialog" class="dlg"><h2 id="agentDlgTitle">Add Swap Agent</h2><p class="muted" id="agentDlgHint">A code (SA-###) is assigned automatically. Opening stock is posted to the stock ledger.</p>
+<label>Agent name *<input name="agent_name" required minlength="2" maxlength="120" autocomplete="off"></label>
+<label>Shop name *<input name="shop_name" required minlength="2" maxlength="120" autocomplete="off"></label>
+<label>Location<input name="location" maxlength="160" placeholder="Estate / area" autocomplete="off"></label>
+<label>Phone number<input name="phone" maxlength="30" inputmode="tel" placeholder="0712 345 678" autocomplete="off"></label>
+<label id="openingRow">Opening canister stock<input name="opening_stock" type="number" min="0" max="10000" step="1" value="0" inputmode="numeric"></label>
+<p id="agentDlgMsg" class="msg bad" role="alert"></p>
+<div class="dlgactions"><button type="button" class="light" data-close>Cancel</button><button type="submit" id="agentSave">Add agent</button></div></form></dialog>
+
+<dialog id="accountDialog"><form id="accountForm" method="dialog" class="dlg"><h2>Create agent login</h2><p class="muted" id="accountFor"></p>
+<label>Full name<input name="full_name" required maxlength="120"></label>
+<label>Email<input name="email" type="email" required autocomplete="off"></label>
+<label>Temporary password (min 10 characters)<input name="password" type="text" minlength="10" required autocomplete="off"></label>
+<p id="accountMsg" class="msg bad" role="alert"></p>
+<div class="dlgactions"><button type="button" class="light" data-close>Cancel</button><button type="submit">Create login</button></div></form></dialog>
+
+<dialog id="historyDialog"><div class="dlg wide"><h2 id="historyTitle">Stock history</h2><div class="tablewrap"><table><thead><tr><th>Date</th><th>Movement</th><th>Qty</th><th>Reference</th><th>By</th><th>Notes</th></tr></thead><tbody id="historyRows"></tbody></table></div><div class="dlgactions"><button type="button" class="light" data-close>Close</button></div></div></dialog>
+
+<script src="/swap-agents.js?v=4.3.2" defer></script></body></html>
